@@ -1,23 +1,26 @@
-# SDR / MPX logger prototype
+# SDR / MPX logger
 
-Once per second it copies the latest SDR# SNR Logger row and reads the MPXTool measurement table by OCR. A CSV is written every 60 samples to `output/`.
+Logs SDR# and MPXTool values once per second. Capture and reading are separate steps, so a run can be read again later without measuring again.
+
+1. **Capture**: each second it stores the latest SDR# SNR Logger row and the raw image of the MPXTool measurement table (`output/run_*/capture.csv` and `output/run_*/mpx/*.png`). Every row is written to disk at once, so Ctrl+C or a crash loses nothing.
+2. **Processing**: after Ctrl+C it reads every table image and writes `output/run_*/readings.csv`.
+
+The MPXTool table is read by comparing each character with exact templates of MPXTool's pixel font, not by OCR. A cell containing a character with no template (today the digit **6**, and the `---` shown when there is no signal) is left blank. Values are never guessed.
 
 ## Target environment
 
-This is intended to run on the Windows VM where SDR# v1.0.0.1921 (32-bit) and MPXTool 2.10.03 are installed.
+The Windows VM with SDR# v1.0.0.1921 (32-bit) and MPXTool 2.10.03.
 
-- **SDR#:** open the SNR Logger panel, set the interval to 1 s and start it. The logger finds the SDR# folder from its running window and reads the newest `SDRSharp_*_SNR.csv` there; if SNR Logger writes elsewhere, pass that folder: `python logger.py "D:\folder"`. Its columns are copied with their own names, prefixed `SDR# `. A file not written for 5 s counts as stopped and leaves those cells blank.
-- **MPXTool:** keep its window visible and unobstructed; the table is read from the screen. Check `output/check_mpx.png` after the first sample.
+- **SDR#:** open the SNR Logger panel, set the interval to 1 s and start it. The logger finds the SDR# folder from its running window and reads the newest `SDRSharp_*_SNR.csv` there. If SNR Logger writes somewhere else, pass that folder: `python logger.py "D:\folder"`. If the file is not written for 5 s, SNR Logger counts as stopped and those cells stay blank.
+- **MPXTool:** keep its window visible and unobstructed, at its usual size. The table is cropped from the window.
 
-## Run from source
+## Run
 
-1. Install Python 3.11+ and Tesseract OCR on the VM (`winget install UB-Mannheim.TesseractOCR`, or the installer from https://github.com/UB-Mannheim/tesseract/wiki). `pip` does not install Tesseract itself.
-2. In this folder run `python -m pip install -r requirements.txt`.
-3. Check the parsers: `python test_logger.py` prints `OK`.
-4. Run `python logger.py` in a terminal. Stop with Ctrl+C.
+1. Install Python 3.11+, then in this folder run `python -m pip install -r requirements.txt`. Tesseract is no longer needed.
+2. Check: `python test_logger.py` prints `OK`.
+3. Run `python logger.py`. Stop with Ctrl+C; it then builds `readings.csv` and lists how many MPXTool cells stayed blank.
+4. To read a run again (for example after adding the "6" template): `python logger.py --process output\run_YYYYMMDD_HHMMSS`.
 
-The MPXTool OCR only records the text it recognizes; blank cells mean OCR did not find a value, but it can also misread digits (0 read as 6 was seen). Verify every field against the application before using readings in a thesis or compliance assessment. This prototype does not determine regulatory compliance.
+Images are saved in grayscale, about 26 KB each: roughly 90 MB per hour of capture.
 
-## Executable
-
-After validating OCR, package on the target Windows machine with PyInstaller: `pyinstaller --onefile --console logger.py`. Tesseract must still be installed or bundled separately and its executable discoverable by pytesseract.
+Verify the readings against the applications before using them in a thesis or compliance assessment. This prototype does not determine regulatory compliance.

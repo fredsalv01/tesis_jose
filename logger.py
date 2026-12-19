@@ -1,11 +1,11 @@
-# SDR/MPX one-minute logger
-# On the target VM, install Python 3.11+ and Tesseract OCR, then run:
-#   python logger.py                      (finds the SDR# folder from its running window)
-#   python logger.py "D:\path\to\folder"  (folder where SNR Logger writes, if it is not the SDR# folder)
-# SDR#: values come from its SNR Logger panel (start it, interval 1 s). This script copies the latest row
-#   of the newest SDRSharp_*_SNR.csv, keeping SNR Logger's own column names.
-# MPXTool: its measurement table is read by OCR. A CSV is written every 60 samples under ./output.
-# OCR is not a calibrated measurement; verify MPXTool readings against the application before research use.
+# SDR/MPX logger: capture now, read later.
+#   python logger.py                      capture every second until Ctrl+C, then build the CSV
+#   python logger.py "D:\snr\folder"      same, if SNR Logger does not write next to SDRSharp.exe
+#   python logger.py --process output\run_20261219_155655   rebuild a run's CSV from its saved images
+# Capture keeps, each second, the latest SDR# SNR Logger row and the raw MPXTool table image
+# (output/run_*/capture.csv + mpx/*.png). Processing reads each table image with exact templates of
+# MPXTool's pixel font and writes output/run_*/readings.csv. A cell holding any glyph that is not a known
+# template stays blank: values are never guessed.
 import csv
 import ctypes
 import re
@@ -16,26 +16,17 @@ from pathlib import Path
 
 try:
     import mss
-    import pytesseract
     from PIL import Image
     import pygetwindow as gw
 except ImportError as e:
     raise SystemExit(f"Missing dependency: {e}. Install with: pip install -r requirements.txt")
 
-import os, shutil
-# pytesseract only wraps tesseract.exe; the installer does not add it to PATH, so check the default folders.
-if not shutil.which("tesseract"):
-    for exe in (Path(os.environ.get("ProgramFiles", r"C:\Program Files"), "Tesseract-OCR", "tesseract.exe"),
-                Path(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe")):
-        if exe.exists():
-            pytesseract.pytesseract.tesseract_cmd = str(exe); break
-    else:
-        raise SystemExit("Tesseract OCR not found. Install it with: winget install UB-Mannheim.TesseractOCR "
-                         "(or https://github.com/UB-Mannheim/tesseract/wiki), then reopen the terminal.")
+OUT = Path(__file__).resolve().parent / "output"
 
 # --- SDR# via SNR Logger ---------------------------------------------------------------------------
 SDR_WORDS = ["airspy", "sdrsharp", "sdr#"]
-SNR_GLOB = "SDRSharp_*_SNR.csv"  # e.g. SDRSharp_20210315_140603Z_SNR.csv
+SNR_GLOB = "SDRSharp_*_SNR.csv"  # e.g. SDRSharp_20261219_142621Z_SNR.csv
+SDR_COLS = ["SDR# Timestamp", "SDR# Frequency", "SDR# SNR", "SDR# Peak", "SDR# Floor"]
 STALE_S = 5  # ponytail: newest file untouched this long = SNR Logger stopped; keep its interval below this
 
 def process_folder(hwnd):
@@ -66,23 +57,36 @@ def read_snr_logger(folder):
     # lines[-1] is "" after a finished row, or a row SDR# is still writing: take the one before it
     return parse_snr(header, lines[-2].strip()) if len(lines) >= 2 else {}
 
-# --- MPXTool via OCR ---------------------------------------------------------------------------------
-# MPXTool columns are named exactly like its on-screen labels. Audio Level keeps both bars as "L, R".
+# --- MPXTool table by glyph templates ------------------------------------------------------------------
+# Columns are named exactly like MPXTool's labels. Audio Level keeps both bars as "L, R".
 MPX_FIELDS = ["SRC Input Rate", "SRC Output Rate", "SRC Ratio", "MPX", "Maximum Hold",
               "Audio Level", "Pilot Level", "Pilot Modulation", "RDS Injection"]
-# Case-sensitive label patterns, loose on OCR slips seen in tests (SRC->SRE/SRG, MPX->MP?, Pilot->Bilot).
-# Case matters: "MP" must not hit "MpxTool Version 2.10.03", which OCR puts on the same line as MPX.
-LABELS = {"SRC Input Rate": r"Input Rate", "SRC Output Rate": r"Output Rate", "SRC Ratio": r"Ratio",
-          "MPX": r"\bMP\S?", "Maximum Hold": r"Hold", "Audio Level": r"udio Level",
-          "Pilot Level": r"ilot Level", "Pilot Modulation": r"odulation", "RDS Injection": r"Injection"}
-NUM = r"(\d+(?:[.,]\d+)?)"
-GAP = r"[^A-Za-z0-9\-\n]*?"  # only spaces, %, | between label and value; "---" (no signal) leaves it blank
-# Decimals MPXTool 2.10.03 always shows per field. OCR often drops the 1-2 px decimal point ("4.5" -> "45",
-# "48011.50" -> "4801150"), so a value without exactly these decimals is left blank instead of logged 10-100x off.
-DECIMALS = {"SRC Input Rate": 2, "SRC Output Rate": 2, "SRC Ratio": 4, "MPX": 1, "Maximum Hold": 1,
-            "Audio Level": 1, "Pilot Level": 2, "Pilot Modulation": 1, "RDS Injection": 1}
-# ponytail: table crop as fractions of the window, measured on the 2026-12-19 recording; check output/check_mpx.png
-MPX_CROP, MPX_SCALE, MPX_THRESHOLD = (0.13, 0.78, 0.70, 1.0), 4, 150
+# Table rows top to bottom as (left column, right column); None = not logged (Version, Underruns, Overruns).
+MPX_ROWS = [(None, "MPX"), ("SRC Input Rate", "Maximum Hold"), ("SRC Output Rate", "Audio Level"),
+            ("SRC Ratio", "Pilot Level"), (None, "Pilot Modulation"), (None, "RDS Injection")]
+# Format MPXTool 2.10.03 always uses; a read that does not fit it is left blank.
+FORMAT = {"SRC Input Rate": r"\d{5}\.\d{2}", "SRC Output Rate": r"\d{5}\.\d{2}", "SRC Ratio": r"\d\.\d{4}",
+          "MPX": r"\d+\.\d", "Maximum Hold": r"\d+\.\d", "Audio Level": r"\d+\.\d", "Pilot Level": r"\d+\.\d{2}",
+          "Pilot Modulation": r"\d+\.\d", "RDS Injection": r"\d+\.\d"}  # ponytail: rates assume 48 kHz class
+# ponytail: table crop as fractions of the MPXTool window, measured on the 2026-12-19 recording
+MPX_CROP = (0.13, 0.78, 0.70, 1.0)
+INK = 200  # table text is drawn at ~250 on a ~100-170 background; cell dividers stay below this
+# MPXTool's pixel font ("#" = text pixel, rows joined by "|"), from a VM capture (readings_20261219_155756.png).
+# No "6" yet: a value containing one stays blank until its template is added; rerun --process then.
+GLYPHS = {
+    ".##.|#..#|#..#|#..#|#..#|#..#|.##.": "0",
+    ".#.|##.|.#.|.#.|.#.|.#.|###": "1",
+    "###.|...#|...#|..#.|.#..|#...|####": "2",
+    "###.|...#|...#|.##.|...#|...#|###.": "3",
+    "...#.|..##.|.#.#.|#..#.|#####|...#.|...#.": "4",
+    "####|#...|#...|###.|...#|...#|###.": "5",
+    "####|...#|..#.|..#.|.#..|.#..|#...": "7",
+    ".##.|#..#|#..#|.##.|#..#|#..#|.##.": "8",
+    ".##.|#..#|#..#|.###|...#|...#|.##.": "9",
+    ".##...#..|#..#.#...|#..#.#...|.##.#.##.|...#.#..#|...#.#..#|..#...##.": "%",
+    ".#|.#|#.": ",",
+    "#|#": ".",
+}
 
 def find_window(words):
     for w in gw.getAllWindows():
@@ -91,63 +95,97 @@ def find_window(words):
             return w
     return None
 
-def read_mpx(text):
-    out = {}
-    for key, label in LABELS.items():
-        m = re.search(label + GAP + NUM + (GAP + NUM if key == "Audio Level" else ""), text)
-        ok = m and all(re.fullmatch(rf"\d+[.,]\d{{{DECIMALS[key]}}}", g) for g in m.groups())
-        out[key] = ", ".join(g.replace(",", ".") for g in m.groups()) if ok else ""
-    return out
-
-def read_mpx_window(img):
-    """OCR an MPXTool window screenshot; returns the raw table crop, the image Tesseract saw, its text, values."""
+def crop_table(img):
     l, t, r, b = MPX_CROP
     w, h = img.size
-    raw = img.crop((int(l * w), int(t * h), int(r * w), int(b * h)))
-    # BICUBIC, not LANCZOS: LANCZOS ringing made Tesseract read this font's 0 as 6 ("10.55" -> "16.55")
-    img = raw.convert("L").resize((raw.width * MPX_SCALE, raw.height * MPX_SCALE), Image.BICUBIC)
-    img = img.point(lambda p: 0 if p > MPX_THRESHOLD else 255)  # light text -> black on white
-    text = pytesseract.image_to_string(img, config="--psm 6")
-    return raw, img, text, read_mpx(text)
+    return img.crop((int(l * w), int(t * h), int(r * w), int(b * h)))
 
-def main():
-    outdir = Path(__file__).resolve().parent / "output"
-    outdir.mkdir(exist_ok=True)
-    snr_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    print("Logger running. Keep SDR# (SNR Logger started) and MPXTool open; Ctrl+C stops.")
-    rows, checked, raw = [], False, None
-    ocr_log = outdir / f"ocr_{datetime.now():%Y%m%d_%H%M%S}.txt"  # MPXTool OCR text of every sample, to audit
-    try:
-        while True:
-            t0 = time.monotonic()
-            now = datetime.now().astimezone()
-            if snr_dir is None and (w := find_window(SDR_WORDS)) and (snr_dir := process_folder(w._hWnd)):
-                print(f"Reading SNR Logger files ({SNR_GLOB}) from {snr_dir}")
-            sdr = read_snr_logger(snr_dir) if snr_dir else {}
-            row = {"timestamp": now.isoformat(timespec="seconds"), **sdr, **{k: "" for k in MPX_FIELDS}}
-            if w := find_window(["mpxtool"]):
-                with getattr(mss, "MSS", mss.mss)() as sct:  # mss 10 renamed mss.mss -> mss.MSS
-                    shot = sct.grab({"left": w.left, "top": w.top, "width": w.width, "height": w.height})
-                raw, img, text, values = read_mpx_window(Image.frombytes("RGB", shot.size, shot.rgb))
-                row.update(values)
-                with ocr_log.open("a", encoding="utf-8") as f: f.write(f"== {row['timestamp']}\n{text}\n")
-                if not checked:  # what OCR sees and reads, to verify the crop once per run
-                    img.save(outdir / "check_mpx.png"); (outdir / "check_mpx.txt").write_text(text, encoding="utf-8")
-                    checked = True
-            rows.append(row)
-            print(now.strftime("%H:%M:%S"), "SDR#:", "ok" if sdr else "no SNR Logger data",
-                  "| MPXTool:", "ok" if any(row[k] for k in MPX_FIELDS) else "no values")
-            if len(rows) >= 60:
-                path = outdir / f"readings_{now.strftime('%Y%m%d_%H%M%S')}.csv"
-                sdr_cols = dict.fromkeys(k for r in rows for k in r if k.startswith("SDR# "))  # from its header
-                fields = ["timestamp", *sdr_cols, *MPX_FIELDS]
-                with path.open("w", newline="", encoding="utf-8-sig") as f:
-                    writer = csv.DictWriter(f, fieldnames=fields, restval="")
-                    writer.writeheader(); writer.writerows(rows)
-                if raw: raw.save(path.with_suffix(".png"))  # unprocessed table at the last row, to check OCR
-                print(f"Saved {path}"); rows.clear()
-            time.sleep(max(0, 1 - (time.monotonic() - t0)))  # 1 s per sample unless OCR itself is slower
-    except KeyboardInterrupt:
-        print("Stopped. Incomplete minute was not written.")
+def runs(flags):
+    """[(first, last)] index ranges of consecutive True values."""
+    out, start = [], None
+    for i, f in enumerate([*flags, False]):
+        if f and start is None: start = i
+        if not f and start is not None: out.append((start, i - 1)); start = None
+    return out
 
-if __name__ == "__main__": main()
+def read_table(img):
+    """MPXTool table image -> {field: value}. Rows and columns are found from the pixels; each value is the
+    ink right of the widest gap in its cell, matched glyph by glyph against GLYPHS."""
+    g = img.convert("L")
+    w, h = g.size
+    px = g.load()
+    ink = lambda x, y: px[x, y] > INK
+    out = dict.fromkeys(MPX_FIELDS, "")
+    rows = [r for r in runs([any(ink(x, y) for x in range(w)) for y in range(h)]) if r[1] - r[0] >= 5]
+    if len(rows) != len(MPX_ROWS): return out  # table hidden or cut: never map values to the wrong rows
+    div = max(range(w // 3, 2 * w // 3), key=lambda x: sum(160 < px[x, y] <= INK for y in range(h)))
+
+    def bmp(y0, y1, a, b):
+        ys = [y for y in range(y0, y1 + 1) if any(ink(x, y) for x in range(a, b + 1))]
+        return "|".join("".join("#" if ink(x, y) else "." for x in range(a, b + 1)) for y in ys) if ys else ""
+
+    def decode(y0, y1, a, b):  # one ink run; touching glyphs ("47", "48") are split where a template fits
+        if c := GLYPHS.get(bmp(y0, y1, a, b)): return c
+        for m in range(a, b):
+            if (c := GLYPHS.get(bmp(y0, y1, a, m))) and (rest := decode(y0, y1, m + 1, b)): return c + rest
+        return None
+
+    for (y0, y1), fields in zip(rows, MPX_ROWS):
+        for (x0, x1), field in zip(((0, div - 1), (div + 1, w - 1)), fields):
+            cell = [(x0 + a, x0 + b) for a, b in runs([any(ink(x, y) for y in range(y0, y1 + 1)) for x in range(x0, x1 + 1)])]
+            if not field or not cell: continue
+            gaps = [cell[i + 1][0] - cell[i][1] for i in range(len(cell) - 1)]
+            value = cell[max(range(len(gaps)), key=gaps.__getitem__) + 1:] if gaps else cell
+            text = [decode(y0, y1, a, b) for a, b in value]
+            if None in text: continue  # unknown glyph ("6", "---"): blank, not a guess
+            nums = re.findall(r"\d+\.\d+|\d+", "".join(text))
+            if len(nums) == (2 if field == "Audio Level" else 1) and all(re.fullmatch(FORMAT[field], n) for n in nums):
+                out[field] = ", ".join(nums)
+    return out
+
+# --- capture and processing ----------------------------------------------------------------------------
+def capture(snr_dir):
+    run = OUT / f"run_{datetime.now():%Y%m%d_%H%M%S}"
+    (run / "mpx").mkdir(parents=True)
+    print(f"Capturing to {run}. Keep SDR# (SNR Logger started) and MPXTool open; Ctrl+C stops.")
+    with (run / "capture.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=["timestamp", *SDR_COLS, "mpx_image"], extrasaction="ignore")
+        writer.writeheader()
+        try:
+            while True:
+                t0 = time.monotonic()
+                now = datetime.now().astimezone()
+                if snr_dir is None and (w := find_window(SDR_WORDS)) and (snr_dir := process_folder(w._hWnd)):
+                    print(f"Reading SNR Logger files ({SNR_GLOB}) from {snr_dir}")
+                row = {"timestamp": now.isoformat(timespec="seconds"), **(read_snr_logger(snr_dir) if snr_dir else {})}
+                if w := find_window(["mpxtool"]):
+                    with getattr(mss, "MSS", mss.mss)() as sct:  # mss 10 renamed mss.mss -> mss.MSS
+                        shot = sct.grab({"left": w.left, "top": w.top, "width": w.width, "height": w.height})
+                    name = f"{now:%Y%m%d_%H%M%S}.png"
+                    # gray is all read_table uses, and half the disk of RGB (~26 KB, ~90 MB per hour)
+                    crop_table(Image.frombytes("RGB", shot.size, shot.rgb)).convert("L").save(run / "mpx" / name)
+                    row["mpx_image"] = name
+                writer.writerow(row); f.flush()  # every second on disk: Ctrl+C or a crash loses nothing
+                print(now.strftime("%H:%M:%S"), "SDR#:", "ok" if "SDR# SNR" in row else "no SNR Logger data",
+                      "| MPXTool:", "ok" if "mpx_image" in row else "window not found")
+                time.sleep(max(0, 1 - (time.monotonic() - t0)))
+        except KeyboardInterrupt:
+            print("Capture stopped.")
+    process(run)
+
+def process(run):
+    rows = list(csv.DictReader((run / "capture.csv").open(encoding="utf-8-sig")))
+    blank = dict.fromkeys(MPX_FIELDS, 0)
+    path = run / "readings.csv"
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=["timestamp", *SDR_COLS, *MPX_FIELDS])
+        writer.writeheader()
+        for r in rows:
+            vals = read_table(Image.open(run / "mpx" / r["mpx_image"])) if r.get("mpx_image") else {}
+            for k in MPX_FIELDS: blank[k] += not vals.get(k)
+            writer.writerow({**{k: r.get(k, "") for k in ["timestamp", *SDR_COLS]}, **{k: vals.get(k, "") for k in MPX_FIELDS}})
+    print(f"Saved {path} ({len(rows)} rows). Blank MPXTool cells:", ", ".join(f"{k} {n}" for k, n in blank.items() if n) or "none")
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--process": process(Path(sys.argv[2]))
+    else: capture(Path(sys.argv[1]) if len(sys.argv) > 1 else None)
