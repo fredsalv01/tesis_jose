@@ -29,20 +29,21 @@ if not shutil.which("tesseract"):
         raise SystemExit("Tesseract OCR not found. Install it with: winget install UB-Mannheim.TesseractOCR "
                          "(or https://github.com/UB-Mannheim/tesseract/wiki), then reopen the terminal.")
 
-FIELDS = [
-    "sdr_peak_dbfs", "sdr_floor_dbfs", "sdr_snr_db",
-    "source_input_rate", "source_output_rate", "source_ratio", "mpx", "maximum_hold",
-    "pilot_level", "pilot_modulation", "rds_injection",
-]
-# OCR text labels as visible in MPXTool 2.10.03. The application layout may require tuning.
-LABELS = {
-    "source_input_rate": ["Source Input Rate", "Input Rate"],
-    "source_output_rate": ["Source Output Rate", "Output Rate"],
-    "source_ratio": ["Source Ratio", "Ratio"],
-    "mpx": ["MPX"], "maximum_hold": ["Maximum Hold", "Max Hold"],
-    "pilot_level": ["Pilot Level"], "pilot_modulation": ["Pilot Modulation"],
-    "rds_injection": ["RDS Injection"],
-}
+# MPXTool columns are named exactly like its on-screen labels. Audio Level keeps both bars as "L, R".
+MPX_FIELDS = ["SRC Input Rate", "SRC Output Rate", "SRC Ratio", "MPX", "Maximum Hold",
+              "Audio Level", "Pilot Level", "Pilot Modulation", "RDS Injection"]
+FIELDS = ["sdr_peak_dbfs", "sdr_floor_dbfs", "sdr_snr_db", *MPX_FIELDS]
+# Case-sensitive label patterns, loose on OCR slips seen in tests (SRC->SRE/SRG, MPX->MP?, Pilot->Bilot).
+# Case matters: "MP" must not hit "MpxTool Version 2.10.03", which OCR puts on the same line as MPX.
+LABELS = {"SRC Input Rate": r"Input Rate", "SRC Output Rate": r"Output Rate", "SRC Ratio": r"Ratio",
+          "MPX": r"\bMP\S?", "Maximum Hold": r"Hold", "Audio Level": r"udio Level",
+          "Pilot Level": r"ilot Level", "Pilot Modulation": r"odulation", "RDS Injection": r"Injection"}
+NUM = r"(\d+(?:[.,]\d+)?)"
+GAP = r"[^A-Za-z0-9\-\n]*?"  # only spaces, %, | between label and value; "---" (no signal) leaves it blank
+# SDR# shows these only in the spectrum hover tooltip. Peak/Floor must carry a minus and all show one
+# decimal, so OCR slips like "276.6" (lost minus) or "3" stay blank instead of being logged wrong.
+SDR = {"sdr_peak_dbfs": r"Peak\W*?(-\d+[.,]\d)", "sdr_floor_dbfs": r"Floor\W*?(-\d+[.,]\d)",
+       "sdr_snr_db": r"SNR\W*?(\d{1,2}[.,]\d)"}  # SNR >= 100 dB is an OCR slip ("314,2" seen)
 
 def window_box(words):
     for w in gw.getAllWindows():
@@ -51,50 +52,55 @@ def window_box(words):
             return {"left": w.left, "top": w.top, "width": w.width, "height": w.height}
     return None
 
-def number(text):
-    m = re.search(r"[-+]?\d+(?:[.,]\d+)?", text.replace(" ", ""))
-    return m.group(0).replace(",", ".") if m else ""
-
 def read_sdr(text):
-    # SDR# displays Peak/Floor/SNR in the spectrum hover tooltip. Leave blank unless OCR sees it.
     out = {}
-    for key, patterns in {"sdr_peak_dbfs": [r"Peak\s*[:=]?\s*([-+\d.,]+)"],
-                          "sdr_floor_dbfs": [r"Floor\s*[:=]?\s*([-+\d.,]+)"],
-                          "sdr_snr_db": [r"SNR\s*[:=]?\s*([-+\d.,]+)"]}.items():
-        out[key] = ""
-        for p in patterns:
-            m = re.search(p, text, re.I)
-            if m: out[key] = m.group(1).replace(",", ".")
+    for key, pattern in SDR.items():
+        m = re.search(pattern, text)
+        out[key] = m.group(1).replace(",", ".") if m else ""
     return out
 
 def read_mpx(text):
-    out = {k: "" for k in LABELS}
-    lines = [re.sub(r"\s+", " ", x).strip() for x in text.splitlines() if x.strip()]
-    for key, aliases in LABELS.items():
-        for i, line in enumerate(lines):
-            if any(a.lower() in line.lower() for a in aliases):
-                val = number(line)
-                if not val and i + 1 < len(lines): val = number(lines[i+1])
-                if val: out[key] = val; break
+    out = {}
+    for key, label in LABELS.items():
+        m = re.search(label + GAP + NUM + (GAP + NUM if key == "Audio Level" else ""), text)
+        out[key] = ", ".join(g.replace(",", ".") for g in m.groups()) if m else ""
     return out
+
+# Per window: title words, crop as fractions of the window (left, top, right, bottom), upscale, threshold, parser.
+# ponytail: fractions measured on the 2026-12-19 recording; if a layout changes, look at output/check_*.png
+TARGETS = {
+    "sdr": (["airspy", "sdrsharp", "sdr#"], (0.25, 0.05, 1.0, 0.60), 3, None, read_sdr),  # spectrum + tooltip
+    "mpx": (["mpxtool"], (0.13, 0.78, 0.70, 1.0), 4, 150, read_mpx),                     # measurement table
+}
+
+def read_window(img, name):
+    """OCR one window screenshot; returns the image Tesseract saw and the parsed values."""
+    _, (l, t, r, b), scale, threshold, parser = TARGETS[name]
+    w, h = img.size
+    img = img.crop((int(l * w), int(t * h), int(r * w), int(b * h))).convert("L")
+    img = img.resize((img.width * scale, img.height * scale), Image.LANCZOS)  # small UI fonts need ~3-4x
+    if threshold: img = img.point(lambda p: 0 if p > threshold else 255)  # light text -> black on white
+    return img, parser(pytesseract.image_to_string(img, config="--psm 6"))
 
 def main():
     outdir = Path(__file__).resolve().parent / "output"
     outdir.mkdir(exist_ok=True)
     print("Visible screen logger running. Keep SDR# and MPXTool open; Ctrl+C stops.")
-    rows = []
+    rows, checked = [], set()
     try:
         while True:
+            t0 = time.monotonic()
             now = datetime.now().astimezone()
             row = {"timestamp": now.isoformat(timespec="seconds"), **{k:"" for k in FIELDS}}
             with getattr(mss, "MSS", mss.mss)() as sct:  # mss 10 renamed mss.mss -> mss.MSS
-                for title, words, parser in [("sdr", ["airspy", "sdrsharp", "sdr#"], read_sdr),
-                                             ("mpx", ["mpxtool"], read_mpx)]:
-                    box = window_box(words)
+                for name in TARGETS:
+                    box = window_box(TARGETS[name][0])
                     if box:
-                        img = Image.frombytes("RGB", sct.grab(box).size, sct.grab(box).rgb)
-                        text = pytesseract.image_to_string(img, config="--psm 6")
-                        row.update(parser(text))
+                        shot = sct.grab(box)
+                        img, values = read_window(Image.frombytes("RGB", shot.size, shot.rgb), name)
+                        row.update(values)
+                        if name not in checked:  # what OCR sees, to verify the crop once per run
+                            img.save(outdir / f"check_{name}.png"); checked.add(name)
             rows.append(row)
             print(now.strftime("%H:%M:%S"), "sample captured")
             if len(rows) >= 60:
@@ -102,7 +108,7 @@ def main():
                 with path.open("w", newline="", encoding="utf-8-sig") as f:
                     writer = csv.DictWriter(f, fieldnames=["timestamp", *FIELDS]); writer.writeheader(); writer.writerows(rows)
                 print(f"Saved {path}"); rows.clear()
-            time.sleep(1)
+            time.sleep(max(0, 1 - (time.monotonic() - t0)))  # 1 s per sample unless OCR itself is slower
     except KeyboardInterrupt:
         print("Stopped. Incomplete minute was not written.")
 
