@@ -1,5 +1,16 @@
 # Parser self-check, no screen needed: python test_logger.py
-from logger import read_mpx, read_sdr
+from PIL import Image, ImageDraw
+from logger import find_vfo, read_mpx, read_sdr
+
+# Synthetic SDR# window: gray text boxes on the side panel must lose to the filter band on the black plot.
+win = Image.new("RGB", (400, 300), (24, 24, 24)); d = ImageDraw.Draw(win)
+d.rectangle((20, 40, 100, 60), fill=(59, 59, 59)); d.rectangle((20, 70, 100, 90), fill=(59, 59, 59))
+d.rectangle((150, 20, 390, 280), fill=(0, 0, 0))          # spectrum plot
+d.rectangle((250, 20, 330, 280), fill=(59, 59, 59))       # filter band
+d.line((290, 20, 290, 280), fill=(130, 54, 56))           # red VFO line splits it
+x, y = find_vfo(win)
+assert 250 <= x <= 330 and 20 <= y <= 280, (x, y)
+assert find_vfo(Image.new("RGB", (400, 300), (24, 24, 24))) is None
 
 # Tesseract output of the real MPXTool 2.10.03 table (x4, threshold 150), slips kept: SRE, MP�, "---".
 idle = read_mpx("""MpxTool Version 2.10,03 | MP\ufffd 0.0 %

@@ -5,6 +5,7 @@
 # and writes a timestamped CSV every 60 seconds under ./output.
 # OCR is not a calibrated measurement; verify readings against the applications before research use.
 import csv
+import ctypes
 import re
 import time
 from datetime import datetime
@@ -73,6 +74,28 @@ TARGETS = {
     "mpx": (["mpxtool"], (0.13, 0.78, 0.70, 1.0), 4, 150, read_mpx),                     # measurement table
 }
 
+def find_vfo(img):
+    """(x, y) inside SDR#'s filter band, in window pixels, or None.
+    The band is a plain gray (~59) stripe drawn over the black spectrum, so the same gray run repeats on many
+    rows; text boxes of the same gray are only a few rows tall."""
+    g = img.convert("RGB")
+    px, (w, h) = g.load(), g.size
+    gray = lambda p: 45 <= p[1] <= 75 and max(p) - min(p) <= 8
+    runs = {}  # (center, width) in 4-px bins -> rows where it appears
+    for y in range(0, h, 2):  # ponytail: pure-Python scan, only runs while the tooltip is missing
+        x = 0
+        while x < w:
+            if not gray(px[x, y]): x += 1; continue
+            x0 = x
+            while x < w and gray(px[x, y]): x += 1
+            # pure-black plot on one side (the red VFO line splits the band in two halves); side panels are
+            # gray ~24 on both sides, so their gray text boxes don't count
+            if x - x0 >= 20 and 3 <= x0 and x + 3 < w and min(max(px[x0 - 3, y]), max(px[x + 3, y])) < 10:
+                runs.setdefault(((x0 + x) // 2 // 4, (x - x0) // 8), []).append(y)
+    if not runs: return None
+    (cbin, _), ys = max(runs.items(), key=lambda kv: len(kv[1]))
+    return (cbin * 4 + 2, ys[len(ys) // 2]) if len(ys) >= 5 else None
+
 def read_window(img, name):
     """OCR one window screenshot; returns the image Tesseract saw and the parsed values."""
     _, (l, t, r, b), scale, threshold, parser = TARGETS[name]
@@ -97,8 +120,13 @@ def main():
                     box = window_box(TARGETS[name][0])
                     if box:
                         shot = sct.grab(box)
-                        img, values = read_window(Image.frombytes("RGB", shot.size, shot.rgb), name)
+                        full = Image.frombytes("RGB", shot.size, shot.rgb)
+                        img, values = read_window(full, name)
                         row.update(values)
+                        # no tooltip read: hover SDR#'s filter band so the next sample shows Peak/Floor/SNR
+                        # ponytail: re-aims on every empty sample; if it ever oscillates, aim only every N misses
+                        if name == "sdr" and not any(values.values()) and (spot := find_vfo(full)):
+                            ctypes.windll.user32.SetCursorPos(box["left"] + spot[0], box["top"] + spot[1])
                         if name not in checked:  # what OCR sees, to verify the crop once per run
                             img.save(outdir / f"check_{name}.png"); checked.add(name)
             rows.append(row)

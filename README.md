@@ -4,7 +4,7 @@ Captures visible SDR# and MPXTool windows and attempts to OCR requested values o
 
 ## Target environment
 
-This is intended to run on the Windows VM where SDR# v1.0.0.1921 (32-bit) and MPXTool 2.10.03 are installed. Keep both windows visible and unobstructed. SDR# Peak/Floor/SNR depend on its spectrum hover tooltip; move the mouse to the station peak so the tooltip is displayed.
+This is intended to run on the Windows VM where SDR# v1.0.0.1921 (32-bit) and MPXTool 2.10.03 are installed. Keep both windows visible and unobstructed. SDR# Peak/Floor/SNR depend on its spectrum hover tooltip; the logger moves the mouse onto the tuned filter band itself whenever the tooltip is missing, so leave the mouse alone while it runs.
 
 ## Run from source
 
