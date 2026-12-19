@@ -18,6 +18,17 @@ try:
 except ImportError as e:
     raise SystemExit(f"Missing dependency: {e}. Install with: pip install -r requirements.txt")
 
+import os, shutil
+# pytesseract only wraps tesseract.exe; the installer does not add it to PATH, so check the default folders.
+if not shutil.which("tesseract"):
+    for exe in (Path(os.environ.get("ProgramFiles", r"C:\Program Files"), "Tesseract-OCR", "tesseract.exe"),
+                Path(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe")):
+        if exe.exists():
+            pytesseract.pytesseract.tesseract_cmd = str(exe); break
+    else:
+        raise SystemExit("Tesseract OCR not found. Install it with: winget install UB-Mannheim.TesseractOCR "
+                         "(or https://github.com/UB-Mannheim/tesseract/wiki), then reopen the terminal.")
+
 FIELDS = [
     "sdr_peak_dbfs", "sdr_floor_dbfs", "sdr_snr_db",
     "source_input_rate", "source_output_rate", "source_ratio", "mpx", "maximum_hold",
@@ -76,7 +87,7 @@ def main():
         while True:
             now = datetime.now().astimezone()
             row = {"timestamp": now.isoformat(timespec="seconds"), **{k:"" for k in FIELDS}}
-            with mss.mss() as sct:
+            with getattr(mss, "MSS", mss.mss)() as sct:  # mss 10 renamed mss.mss -> mss.MSS
                 for title, words, parser in [("sdr", ["airspy", "sdrsharp", "sdr#"], read_sdr),
                                              ("mpx", ["mpxtool"], read_mpx)]:
                     box = window_box(words)

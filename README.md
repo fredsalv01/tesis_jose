@@ -8,7 +8,7 @@ This is intended to run on the Windows VM where SDR# v1.0.0.1921 (32-bit) and MP
 
 ## Run from source
 
-1. Install Python 3.11+ and Tesseract OCR on the VM.
+1. Install Python 3.11+ and Tesseract OCR on the VM (`winget install UB-Mannheim.TesseractOCR`, or the installer from https://github.com/UB-Mannheim/tesseract/wiki). `pip` does not install Tesseract itself.
 2. In this folder run `python -m pip install -r requirements.txt`.
 3. Run `python logger.py` in a terminal. Stop with Ctrl+C.
 
