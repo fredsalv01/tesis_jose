@@ -42,6 +42,17 @@ assert live == {"SRC Input Rate": "48003.42", "SRC Output Rate": "48001.50", "SR
                 "MPX": "105.5", "Maximum Hold": "158.7", "Audio Level": "102.6, 101.2",
                 "Pilot Level": "10.54", "Pilot Modulation": "1.4", "RDS Injection": "5.1"}, live
 
+# Real OCR text from the VM (output/check_mpx.txt, 2026-12-19 15:31, before the BICUBIC fix).
+vm = read_mpx("""| MpxTool Version 2.16,03 | MPX 102.2 %
+J SRE Input Rate 47983,25 | Maximum Hold 111.5 %
+J SRC Output Rate 48004,35 | Audio Level 105.0 %, 104.0 %
+SRC Ratio. 1,005 | Pilot Level 16,55 %
+| SRC Underruns 0 | Pilot Modulation 16%
+SRC. Overruns G | RDS Injection 5.0% .""")
+assert vm == {"SRC Input Rate": "47983.25", "SRC Output Rate": "48004.35", "SRC Ratio": "", "MPX": "102.2",
+              "Maximum Hold": "111.5", "Audio Level": "105.0, 104.0", "Pilot Level": "16.55",
+              "Pilot Modulation": "", "RDS Injection": "5.0"}, vm  # 16.55 was 10.55 on screen: OCR-side slip
+
 # Misreads from the first VM run (2026-12-19): decimal point lost -> blank, not a value 10-100x off.
 lost = read_mpx("""SRC Output Rate 4801150 | Audio Level 157.4 %, 1475 %
 SRC Ratio 1.6003 | Pilot Level 9.4 %

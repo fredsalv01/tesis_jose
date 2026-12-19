@@ -100,21 +100,23 @@ def read_mpx(text):
     return out
 
 def read_mpx_window(img):
-    """OCR an MPXTool window screenshot; returns the image Tesseract saw, its text and the parsed values."""
+    """OCR an MPXTool window screenshot; returns the raw table crop, the image Tesseract saw, its text, values."""
     l, t, r, b = MPX_CROP
     w, h = img.size
-    img = img.crop((int(l * w), int(t * h), int(r * w), int(b * h))).convert("L")
-    img = img.resize((img.width * MPX_SCALE, img.height * MPX_SCALE), Image.LANCZOS)  # small UI font needs ~4x
+    raw = img.crop((int(l * w), int(t * h), int(r * w), int(b * h)))
+    # BICUBIC, not LANCZOS: LANCZOS ringing made Tesseract read this font's 0 as 6 ("10.55" -> "16.55")
+    img = raw.convert("L").resize((raw.width * MPX_SCALE, raw.height * MPX_SCALE), Image.BICUBIC)
     img = img.point(lambda p: 0 if p > MPX_THRESHOLD else 255)  # light text -> black on white
     text = pytesseract.image_to_string(img, config="--psm 6")
-    return img, text, read_mpx(text)
+    return raw, img, text, read_mpx(text)
 
 def main():
     outdir = Path(__file__).resolve().parent / "output"
     outdir.mkdir(exist_ok=True)
     snr_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     print("Logger running. Keep SDR# (SNR Logger started) and MPXTool open; Ctrl+C stops.")
-    rows, checked = [], False
+    rows, checked, raw = [], False, None
+    ocr_log = outdir / f"ocr_{datetime.now():%Y%m%d_%H%M%S}.txt"  # MPXTool OCR text of every sample, to audit
     try:
         while True:
             t0 = time.monotonic()
@@ -126,8 +128,9 @@ def main():
             if w := find_window(["mpxtool"]):
                 with getattr(mss, "MSS", mss.mss)() as sct:  # mss 10 renamed mss.mss -> mss.MSS
                     shot = sct.grab({"left": w.left, "top": w.top, "width": w.width, "height": w.height})
-                img, text, values = read_mpx_window(Image.frombytes("RGB", shot.size, shot.rgb))
+                raw, img, text, values = read_mpx_window(Image.frombytes("RGB", shot.size, shot.rgb))
                 row.update(values)
+                with ocr_log.open("a", encoding="utf-8") as f: f.write(f"== {row['timestamp']}\n{text}\n")
                 if not checked:  # what OCR sees and reads, to verify the crop once per run
                     img.save(outdir / "check_mpx.png"); (outdir / "check_mpx.txt").write_text(text, encoding="utf-8")
                     checked = True
@@ -141,6 +144,7 @@ def main():
                 with path.open("w", newline="", encoding="utf-8-sig") as f:
                     writer = csv.DictWriter(f, fieldnames=fields, restval="")
                     writer.writeheader(); writer.writerows(rows)
+                if raw: raw.save(path.with_suffix(".png"))  # unprocessed table at the last row, to check OCR
                 print(f"Saved {path}"); rows.clear()
             time.sleep(max(0, 1 - (time.monotonic() - t0)))  # 1 s per sample unless OCR itself is slower
     except KeyboardInterrupt:
