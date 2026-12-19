@@ -41,4 +41,13 @@ SRC Overruns 0 | RDS Injection 5.1 %""")
 assert live == {"SRC Input Rate": "48003.42", "SRC Output Rate": "48001.50", "SRC Ratio": "1.0001",
                 "MPX": "105.5", "Maximum Hold": "158.7", "Audio Level": "102.6, 101.2",
                 "Pilot Level": "10.54", "Pilot Modulation": "1.4", "RDS Injection": "5.1"}, live
+
+# Misreads from the first VM run (2026-12-19): decimal point lost -> blank, not a value 10-100x off.
+lost = read_mpx("""SRC Output Rate 4801150 | Audio Level 157.4 %, 1475 %
+SRC Ratio 1.6003 | Pilot Level 9.4 %
+SRC Underruns 0 | Pilot Modulation 15 %
+SRC Overruns 0 | RDS Injection 45 %""")
+assert lost == {"SRC Input Rate": "", "SRC Output Rate": "", "SRC Ratio": "1.6003", "MPX": "",
+                "Maximum Hold": "", "Audio Level": "", "Pilot Level": "", "Pilot Modulation": "",
+                "RDS Injection": ""}, lost  # 1.6003 (0 read as 6) keeps its format: only templates catch it
 print("OK")

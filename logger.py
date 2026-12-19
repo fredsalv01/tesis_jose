@@ -77,6 +77,10 @@ LABELS = {"SRC Input Rate": r"Input Rate", "SRC Output Rate": r"Output Rate", "S
           "Pilot Level": r"ilot Level", "Pilot Modulation": r"odulation", "RDS Injection": r"Injection"}
 NUM = r"(\d+(?:[.,]\d+)?)"
 GAP = r"[^A-Za-z0-9\-\n]*?"  # only spaces, %, | between label and value; "---" (no signal) leaves it blank
+# Decimals MPXTool 2.10.03 always shows per field. OCR often drops the 1-2 px decimal point ("4.5" -> "45",
+# "48011.50" -> "4801150"), so a value without exactly these decimals is left blank instead of logged 10-100x off.
+DECIMALS = {"SRC Input Rate": 2, "SRC Output Rate": 2, "SRC Ratio": 4, "MPX": 1, "Maximum Hold": 1,
+            "Audio Level": 1, "Pilot Level": 2, "Pilot Modulation": 1, "RDS Injection": 1}
 # ponytail: table crop as fractions of the window, measured on the 2026-12-19 recording; check output/check_mpx.png
 MPX_CROP, MPX_SCALE, MPX_THRESHOLD = (0.13, 0.78, 0.70, 1.0), 4, 150
 
@@ -91,17 +95,19 @@ def read_mpx(text):
     out = {}
     for key, label in LABELS.items():
         m = re.search(label + GAP + NUM + (GAP + NUM if key == "Audio Level" else ""), text)
-        out[key] = ", ".join(g.replace(",", ".") for g in m.groups()) if m else ""
+        ok = m and all(re.fullmatch(rf"\d+[.,]\d{{{DECIMALS[key]}}}", g) for g in m.groups())
+        out[key] = ", ".join(g.replace(",", ".") for g in m.groups()) if ok else ""
     return out
 
 def read_mpx_window(img):
-    """OCR an MPXTool window screenshot; returns the image Tesseract saw and the parsed values."""
+    """OCR an MPXTool window screenshot; returns the image Tesseract saw, its text and the parsed values."""
     l, t, r, b = MPX_CROP
     w, h = img.size
     img = img.crop((int(l * w), int(t * h), int(r * w), int(b * h))).convert("L")
     img = img.resize((img.width * MPX_SCALE, img.height * MPX_SCALE), Image.LANCZOS)  # small UI font needs ~4x
     img = img.point(lambda p: 0 if p > MPX_THRESHOLD else 255)  # light text -> black on white
-    return img, read_mpx(pytesseract.image_to_string(img, config="--psm 6"))
+    text = pytesseract.image_to_string(img, config="--psm 6")
+    return img, text, read_mpx(text)
 
 def main():
     outdir = Path(__file__).resolve().parent / "output"
@@ -120,10 +126,11 @@ def main():
             if w := find_window(["mpxtool"]):
                 with getattr(mss, "MSS", mss.mss)() as sct:  # mss 10 renamed mss.mss -> mss.MSS
                     shot = sct.grab({"left": w.left, "top": w.top, "width": w.width, "height": w.height})
-                img, values = read_mpx_window(Image.frombytes("RGB", shot.size, shot.rgb))
+                img, text, values = read_mpx_window(Image.frombytes("RGB", shot.size, shot.rgb))
                 row.update(values)
-                if not checked:  # what OCR sees, to verify the crop once per run
-                    img.save(outdir / "check_mpx.png"); checked = True
+                if not checked:  # what OCR sees and reads, to verify the crop once per run
+                    img.save(outdir / "check_mpx.png"); (outdir / "check_mpx.txt").write_text(text, encoding="utf-8")
+                    checked = True
             rows.append(row)
             print(now.strftime("%H:%M:%S"), "SDR#:", "ok" if sdr else "no SNR Logger data",
                   "| MPXTool:", "ok" if any(row[k] for k in MPX_FIELDS) else "no values")
